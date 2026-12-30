@@ -31,6 +31,8 @@
   - Zones set to `Always Hide` stay pinned at `HiddenOpacity` across level transitions, `ClientRestart`, and `PushHUDPreset`/`PopHUDPreset` events without flashing on screen.
 - **Linked Compass & Quests (`LinkCompassQuests`)**
   - Optionally wakes Compass & Time whenever a quest updates, and wakes Quests whenever day/night time segments change.
+- **World Markers & Exploration Ping (`WorldMarkers` / `ObjectivePingDuration`)**
+  - `Hide Until Ping` keeps 3D world objective markers hidden during calm exploration and wakes **World Marker + Compass + Time + Quests** for `ObjectivePingDuration` seconds on a DualSense touchpad double-tap (while keeping Vitals and Quickslots hidden).
 - **Native In-Game Mod Menu + `MCS_Preview_v1` Live HUD Preview**
   - Built on **ModCore Settings** (`menu_contributions` + `settings_api`) with real HUD preview textures (`assets/preview_*.png`) loaded via `KismetRenderingLibrary:ImportFileAsTexture2D` and weak handles.
 - **Configurable Timings & Floor Opacity**

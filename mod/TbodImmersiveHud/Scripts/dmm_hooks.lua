@@ -8,6 +8,18 @@ local ZONE_MODES = {
     { value = 2, label = "Adaptive" },
 }
 
+local WORLD_MARKER_MODES = {
+    { value = 0, label = "Always Show" },
+    { value = 1, label = "Hide Until Ping" },
+}
+
+local PING_DURATION_CHOICES = {
+    { value = 2.0, label = "2.0 s" },
+    { value = 4.0, label = "4.0 s" },
+    { value = 6.0, label = "6.0 s" },
+    { value = 8.0, label = "8.0 s" },
+}
+
 local SWITCH_CHOICES = {
     { value = 0, label = "Off" },
     { value = 1, label = "On" },
@@ -87,6 +99,24 @@ function M.menu(_context)
                 default = 2,
                 description = "Active objective tracker and its dark backdrop. Fades cleanly with zero lingering vignette.",
                 values = ZONE_MODES,
+            },
+            {
+                id = "WorldMarkers",
+                group = "HudZones",
+                label = "World Markers",
+                widget = "cycler",
+                default = 0,
+                description = "3D world objective markers, 2D compass & time, and quests. Hide Until Ping keeps world markers hidden until you double-tap the DualSense touchpad (which wakes World Marker, Compass, Time & Quests).",
+                values = WORLD_MARKER_MODES,
+            },
+            {
+                id = "ObjectivePingDuration",
+                group = "AdaptiveBehavior",
+                label = "Objective Ping Duration",
+                widget = "cycler",
+                default = 4.0,
+                description = "How long World Marker, Compass, Time & Quests stay visible after a DualSense touchpad double-tap.",
+                values = PING_DURATION_CHOICES,
             },
             {
                 id = "LinkCompassQuests",

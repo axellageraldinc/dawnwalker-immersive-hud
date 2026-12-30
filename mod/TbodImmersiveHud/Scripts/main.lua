@@ -18,6 +18,7 @@ end
 local MOD_DIR = resolve_mod_dir()
 local INI_CONFIG_PATH = MOD_DIR .. "config.ini"
 local ASSETS_DIR = MOD_DIR .. "assets/"
+local TP_COMMANDS_PATH = (MOD_DIR:gsub("TbodImmersiveHud[/\\]?$", "")) .. "TbodDsConfigurer/tp_commands.log"
 local SCRIPTS_DIR = (function()
     local ok, src = pcall(function() return debug.getinfo(1, "S").source end)
     if ok and type(src) == "string" then
@@ -38,16 +39,21 @@ local MODE_ALWAYS_SHOW = 0
 local MODE_ALWAYS_HIDE = 1
 local MODE_ADAPTIVE    = 2
 
+local WORLD_MARKERS_SHOW = 0
+local WORLD_MARKERS_PING = 1
+
 local cfg = {
-    VitalsMode        = MODE_ADAPTIVE,
-    QuickslotsMode    = MODE_ADAPTIVE,
-    CompassMode       = MODE_ADAPTIVE,
-    QuestsMode        = MODE_ADAPTIVE,
-    LinkCompassQuests = 1,
-    FadeOutDelay      = 4.0,
-    HiddenOpacity     = 0,
-    FadeOutSpeed      = 0.45,
-    FadeInSpeed       = 0.22,
+    VitalsMode            = MODE_ADAPTIVE,
+    QuickslotsMode        = MODE_ADAPTIVE,
+    CompassMode           = MODE_ADAPTIVE,
+    QuestsMode            = MODE_ADAPTIVE,
+    WorldMarkers          = WORLD_MARKERS_SHOW,
+    LinkCompassQuests     = 1,
+    FadeOutDelay          = 4.0,
+    ObjectivePingDuration = 4.0,
+    HiddenOpacity         = 0,
+    FadeOutSpeed          = 0.45,
+    FadeInSpeed           = 0.22,
 }
 
 local function clamp(v, lo, hi)
@@ -62,10 +68,12 @@ local function apply_config_table(values)
     if values.QuickslotsMode ~= nil then cfg.QuickslotsMode = math.floor(clamp(tonumber(values.QuickslotsMode) or 2, 0, 2)) end
     if values.CompassMode ~= nil then cfg.CompassMode = math.floor(clamp(tonumber(values.CompassMode) or 2, 0, 2)) end
     if values.QuestsMode ~= nil then cfg.QuestsMode = math.floor(clamp(tonumber(values.QuestsMode) or 2, 0, 2)) end
+    if values.WorldMarkers ~= nil then cfg.WorldMarkers = math.floor(clamp(tonumber(values.WorldMarkers) or 0, 0, 1)) end
     if values.LinkCompassQuests ~= nil then
         cfg.LinkCompassQuests = (tonumber(values.LinkCompassQuests) or 1) ~= 0 and 1 or 0
     end
     if values.FadeOutDelay ~= nil then cfg.FadeOutDelay = clamp(tonumber(values.FadeOutDelay) or 4.0, 1.0, 10.0) end
+    if values.ObjectivePingDuration ~= nil then cfg.ObjectivePingDuration = clamp(tonumber(values.ObjectivePingDuration) or 4.0, 2.0, 8.0) end
     if values.HiddenOpacity ~= nil then cfg.HiddenOpacity = clamp(tonumber(values.HiddenOpacity) or 0, 0, 50) end
     if values.FadeOutSpeed ~= nil then cfg.FadeOutSpeed = clamp(tonumber(values.FadeOutSpeed) or 0.45, 0.1, 1.5) end
     if values.FadeInSpeed ~= nil then cfg.FadeInSpeed = clamp(tonumber(values.FadeInSpeed) or 0.22, 0.1, 1.0) end
@@ -553,6 +561,30 @@ local zones = {
     quests     = { widgets = {}, alpha = 1.0, target = 1.0, wakeUntil = 0 },
 }
 
+local spatial = {
+    methodHostWeak = nil,
+    methodHostLabel = nil,
+    containerWeak = nil,
+    compassContainerWeak = nil,
+    compassWidgetWeak = nil,
+    ancestorWeaks = {},
+    extraWidgets = {},
+    alpha = 1.0,
+    target = 1.0,
+    pingUntil = 0,
+    lastAppliedShown = nil,
+    loggedEnableResult = false,
+    loggedDisableResult = false,
+    loggedPingDiag = false,
+    resolvedDesc = "none",
+}
+
+local tpLogState = {
+    initialized = false,
+    offset = 0,
+    loggedOpen = false,
+}
+
 local fadeRunning = false
 local wakeTimerEpoch = 0
 local monitorRunning = false
@@ -574,6 +606,25 @@ local function clear_hud_refs()
     weak_release(hudTimerWeak); hudTimerWeak = nil
     weak_release(statBarWeak);  statBarWeak = nil
     weak_release(hudWeak);      hudWeak = nil
+    weak_release(spatial.methodHostWeak); spatial.methodHostWeak = nil
+    spatial.methodHostLabel = nil
+    weak_release(spatial.containerWeak);  spatial.containerWeak = nil
+    weak_release(spatial.compassContainerWeak); spatial.compassContainerWeak = nil
+    weak_release(spatial.compassWidgetWeak);    spatial.compassWidgetWeak = nil
+    for _, aw in ipairs(spatial.ancestorWeaks) do
+        weak_release(aw)
+    end
+    spatial.ancestorWeaks = {}
+    for _, sw in ipairs(spatial.extraWidgets) do
+        weak_release(sw)
+    end
+    spatial.extraWidgets = {}
+    spatial.lastAppliedShown = nil
+    spatial.loggedEnableResult = false
+    spatial.loggedDisableResult = false
+    spatial.loggedPingDiag = false
+    spatial.resolvedDesc = "none"
+    spatial.pingUntil = 0
     lastTimerSeg, lastTimerDay, lastTimerProg, lastStatProg = nil, nil, nil, nil
     fadeRunning = false
     wakeTimerEpoch = wakeTimerEpoch + 1
@@ -640,7 +691,118 @@ local function compute_zone_target(zoneName, now)
     if is_zone_held(zoneName) or now < zones[zoneName].wakeUntil then
         return 1.0
     end
+    if (zoneName == "compass" or zoneName == "quests") and cfg.WorldMarkers == WORLD_MARKERS_PING and now < spatial.pingUntil then
+        return 1.0
+    end
     return clamp(cfg.HiddenOpacity / 100.0, 0.0, 0.5)
+end
+
+local VIS_VISIBLE = 0
+local VIS_COLLAPSED = 1
+local VIS_HIDDEN = 2
+local VIS_SELF_HIT_TEST_INVISIBLE = 4
+
+local function read_widget_visibility(widget)
+    local ok, val = pcall(function() return widget:GetVisibility() end)
+    if ok and type(val) == "number" then return val end
+    local ok2, val2 = pcall(function() return widget.Visibility end)
+    if ok2 and type(val2) == "number" then return val2 end
+    return nil
+end
+
+local function ensure_widget_visible(widget)
+    if not widget then return end
+    local vis = read_widget_visibility(widget)
+    if vis == VIS_COLLAPSED or vis == VIS_HIDDEN then
+        pcall(function() widget:SetVisibility(VIS_SELF_HIT_TEST_INVISIBLE) end)
+    end
+end
+
+local function compute_spatial_target(now)
+    if not inGameplayPawn or isGamePaused then
+        return 1.0
+    end
+    if cfg.WorldMarkers ~= WORLD_MARKERS_PING then
+        return 1.0
+    end
+    if inFocusMode or now < spatial.pingUntil then
+        return 1.0
+    end
+    return 0.0
+end
+
+local function apply_spatial_alpha(alpha, forceMethod)
+    spatial.alpha = alpha
+    local hasWidget = false
+    local wantShown = (alpha > 0.005) or (spatial.target > 0.5)
+    local hideViaPing = (cfg.WorldMarkers == WORLD_MARKERS_PING and inGameplayPawn and not isGamePaused and not wantShown and alpha <= 0.005)
+
+    local container = weak_get(spatial.containerWeak)
+    if container then
+        hasWidget = true
+        pcall(function() container:SetRenderOpacity(alpha) end)
+        if alpha > 0.005 then
+            ensure_widget_visible(container)
+            pcall(function()
+                if container.GetChildrenCount and container.GetChildAt then
+                    local n = container:GetChildrenCount()
+                    for i = 0, n - 1 do
+                        local child = container:GetChildAt(i)
+                        if child and child:IsValid() then
+                            ensure_widget_visible(child)
+                            pcall(function() child:SetRenderOpacity(1.0) end)
+                        end
+                    end
+                end
+            end)
+        elseif hideViaPing then
+            pcall(function() container:SetVisibility(VIS_COLLAPSED) end)
+        end
+    end
+
+    if alpha > 0.005 then
+        for _, awHandle in ipairs(spatial.ancestorWeaks) do
+            local aw = weak_get(awHandle)
+            if aw then
+                ensure_widget_visible(aw)
+                pcall(function() aw:SetRenderOpacity(1.0) end)
+            end
+        end
+    end
+
+    for _, swHandle in ipairs(spatial.extraWidgets) do
+        local sw = weak_get(swHandle)
+        if sw then
+            hasWidget = true
+            pcall(function() sw:SetRenderOpacity(alpha) end)
+            if alpha > 0.005 then
+                ensure_widget_visible(sw)
+            end
+        end
+    end
+
+    local host = weak_get(spatial.methodHostWeak)
+    if host then
+        local methodShown = hasWidget and (alpha > 0.005) or (spatial.target > 0.5)
+        if forceMethod or spatial.lastAppliedShown ~= methodShown then
+            spatial.lastAppliedShown = methodShown
+            if methodShown then
+                local ok, err = pcall(function() host:EnableSpatialMappins() end)
+                if not spatial.loggedEnableResult or not ok then
+                    spatial.loggedEnableResult = true
+                    print(string.format("%s SpatialMappins EnableSpatialMappins() on %s -> ok=%s err=%s\n",
+                        MOD_NAME, tostring(spatial.methodHostLabel), tostring(ok), tostring(err)))
+                end
+            else
+                local ok, err = pcall(function() host:DisableSpatialMappins() end)
+                if not spatial.loggedDisableResult or not ok then
+                    spatial.loggedDisableResult = true
+                    print(string.format("%s SpatialMappins DisableSpatialMappins() on %s -> ok=%s err=%s\n",
+                        MOD_NAME, tostring(spatial.methodHostLabel), tostring(ok), tostring(err)))
+                end
+            end
+        end
+    end
 end
 
 local function read_widget_opacity(widget)
@@ -692,6 +854,9 @@ local function schedule_always_hide_reassert()
     ExecuteInGameThreadWithDelay(200, function()
         if myEpoch == hudEpoch then
             enforce_always_hide()
+            if cfg.WorldMarkers == WORLD_MARKERS_PING then
+                apply_spatial_alpha(compute_spatial_target(os.clock()), true)
+            end
         end
     end)
 end
@@ -703,6 +868,11 @@ local function schedule_next_wake_check(now)
             if not soonest or z.wakeUntil < soonest then
                 soonest = z.wakeUntil
             end
+        end
+    end
+    if cfg.WorldMarkers == WORLD_MARKERS_PING and spatial.pingUntil > now then
+        if not soonest or spatial.pingUntil < soonest then
+            soonest = spatial.pingUntil
         end
     end
     if not soonest then return end
@@ -747,6 +917,21 @@ local function step_fade_driver(myEpoch, prevClock)
         end
     end
 
+    local spTgt = compute_spatial_target(now)
+    spatial.target = spTgt
+    local spDiff = spTgt - spatial.alpha
+    if math.abs(spDiff) <= 0.005 then
+        if spatial.alpha ~= spTgt then
+            apply_spatial_alpha(spTgt, false)
+        end
+    else
+        anyMoving = true
+        local dur = (spDiff > 0) and cfg.FadeInSpeed or cfg.FadeOutSpeed
+        local step = dt / math.max(0.05, dur)
+        local nextAlpha = (spDiff > 0) and math.min(spTgt, spatial.alpha + step) or math.max(spTgt, spatial.alpha - step)
+        apply_spatial_alpha(nextAlpha, false)
+    end
+
     if anyMoving then
         ExecuteInGameThreadWithDelay(16, function()
             step_fade_driver(myEpoch, now)
@@ -769,6 +954,14 @@ evaluate_all_zones = function(immediate)
         elseif math.abs(tgt - z.alpha) > 0.005 then
             anyNeedsFade = true
         end
+    end
+
+    local spTgt = compute_spatial_target(now)
+    spatial.target = spTgt
+    if immediate then
+        apply_spatial_alpha(spTgt, true)
+    elseif math.abs(spTgt - spatial.alpha) > 0.005 then
+        anyNeedsFade = true
     end
 
     if immediate then
@@ -804,6 +997,48 @@ local function wake_zones(list, durationSec)
     for _, name in ipairs(list) do
         wake_zone(name, durationSec)
     end
+end
+
+local function trigger_objective_ping()
+    if not weak_get(hudWeak) then return end
+    if not inGameplayPawn or isGamePaused then return end
+    if cfg.WorldMarkers ~= WORLD_MARKERS_PING then return end
+    spatial.pingUntil = os.clock() + cfg.ObjectivePingDuration
+    -- Wake Exploration set (compass/time + quests) without waking vitals or quickslots
+    wake_zones({ "compass", "quests" }, cfg.ObjectivePingDuration)
+    print(string.format("%s Objective ping triggered (duration=%.1fs)\n", MOD_NAME, cfg.ObjectivePingDuration))
+    if not spatial.loggedPingDiag then
+        spatial.loggedPingDiag = true
+        local sp = weak_get(spatial.containerWeak)
+        local cw = weak_get(spatial.compassWidgetWeak)
+        local cc = weak_get(spatial.compassContainerWeak)
+        local spVis, spOp, spCnt, c0Vis, c0Op = "nil", "nil", -1, "nil", "nil"
+        if sp then
+            spVis = tostring(read_widget_visibility(sp))
+            local o = read_widget_opacity(sp); spOp = o and string.format("%.2f", o) or "nil"
+            pcall(function()
+                if sp.GetChildrenCount then
+                    spCnt = sp:GetChildrenCount()
+                    if spCnt > 0 and sp.GetChildAt then
+                        local c0 = sp:GetChildAt(0)
+                        if c0 and c0:IsValid() then
+                            c0Vis = tostring(read_widget_visibility(c0))
+                            local co = read_widget_opacity(c0); c0Op = co and string.format("%.2f", co) or "nil"
+                        end
+                    end
+                end
+            end)
+        end
+        local cwVis = cw and tostring(read_widget_visibility(cw)) or "nil"
+        local cwOpVal = cw and read_widget_opacity(cw) or nil
+        local cwOp = cwOpVal and string.format("%.2f", cwOpVal) or "nil"
+        local ccVis = cc and tostring(read_widget_visibility(cc)) or "nil"
+        local ccOpVal = cc and read_widget_opacity(cc) or nil
+        local ccOp = ccOpVal and string.format("%.2f", ccOpVal) or "nil"
+        print(string.format("%s SpatialPing diag: sp(vis=%s,op=%s,children=%d,c0Vis=%s,c0Op=%s) WBP_Compass(vis=%s,op=%s) CompassContainer(vis=%s,op=%s)\n",
+            MOD_NAME, spVis, spOp, spCnt, c0Vis, c0Op, cwVis, cwOp, ccVis, ccOp))
+    end
+    evaluate_all_zones(false)
 end
 
 -- ============================================================================
@@ -886,6 +1121,102 @@ local function find_descendant_by_name(rootWidget, targetName)
     return foundWidget
 end
 
+local function contains_uobj(list, target)
+    for _, item in ipairs(list) do
+        if same_uobj(item, target) then return true end
+    end
+    return false
+end
+
+local function collect_non_ancestor_siblings(ancestors, outList)
+    -- Skip index 1 (the protected target itself) so its own children are never faded.
+    for i = 2, #ancestors do
+        local panel = ancestors[i]
+        pcall(function()
+            if panel and panel:IsValid() and panel.GetChildrenCount and panel.GetChildAt then
+                local count = panel:GetChildrenCount()
+                for idx = 0, count - 1 do
+                    local child = panel:GetChildAt(idx)
+                    if child and child:IsValid() and not contains_uobj(ancestors, child) then
+                        outList[#outList + 1] = child
+                    end
+                end
+            end
+        end)
+    end
+end
+
+local function collect_compass_strip_and_spatial(hud, compassContainer, compassWidget)
+    local spContainer = nil
+    local spSource = nil
+
+    if compassWidget then
+        for _, propName in ipairs({ "SpatialPinContainer", "MappinContainer", "SpatialMappins", "SpatialMappinContainer" }) do
+            pcall(function()
+                local prop = compassWidget[propName]
+                if prop and prop:IsValid() then
+                    spContainer = prop
+                    spSource = "WBP_Compass." .. propName
+                end
+            end)
+            if spContainer then break end
+        end
+        if not spContainer then
+            local foundSp = find_descendant_by_name(compassWidget, "SpatialPinContainer")
+            if foundSp then
+                spContainer = foundSp
+                spSource = "WBP_Compass.WidgetTree:SpatialPinContainer"
+            end
+        end
+    end
+
+    if not spContainer and hud then
+        for _, propName in ipairs({ "SpatialPinContainer", "MappinContainer", "SpatialMappins", "SpatialMappinContainer", "WorldMappinContainer" }) do
+            pcall(function()
+                local prop = hud[propName]
+                if prop and prop:IsValid() then
+                    spContainer = prop
+                    spSource = "WBP_GameHUD." .. propName
+                end
+            end)
+            if spContainer then break end
+        end
+    end
+
+    if not spContainer then
+        return nil, nil, {}
+    end
+
+    -- Collect siblings along the ancestor chain inside WBP_Compass so CompassContainer
+    -- and WBP_Compass can stay at opacity 1.0 while the compass strip fades to 0.
+    local stripWidgets = {}
+    local spAncestors = { spContainer }
+    local cur = spContainer
+    for _ = 1, 10 do
+        local okP, p = pcall(function() return cur:GetParent() end)
+        if not okP or not p or not p:IsValid() then break end
+        spAncestors[#spAncestors + 1] = p
+        if compassWidget and same_uobj(p, compassWidget) then break end
+        cur = p
+    end
+    collect_non_ancestor_siblings(spAncestors, stripWidgets)
+
+    if compassWidget and compassContainer and not same_uobj(compassWidget, compassContainer) then
+        local hudAncestors = { compassWidget }
+        local hcur = compassWidget
+        for _ = 1, 8 do
+            local okP, p = pcall(function() return hcur:GetParent() end)
+            if not okP or not p or not p:IsValid() then break end
+            hudAncestors[#hudAncestors + 1] = p
+            if same_uobj(p, compassContainer) then break end
+            hcur = p
+        end
+        collect_non_ancestor_siblings(hudAncestors, stripWidgets)
+    end
+
+    return spContainer, spSource, stripWidgets
+end
+
 local function resolve_hud_widgets(hud)
     local okHud, validHud = pcall(function() return hud ~= nil and hud:IsValid() == true end)
     if not (okHud and validHud) then return end
@@ -916,12 +1247,15 @@ local function resolve_hud_widgets(hud)
         WBP_HUD_SpecialAttackCooldown = true,
     }
     local compassNames = {
-        CompassContainer = true,
         TimeContainer = true,
     }
+    local compassContainer = nil
+    local compassWidget = nil
     local changePromptFallback = nil
     local openFocusWidget = nil
     local questContainer = nil
+    local spatialCandidates = {}
+    local allWidgetNames = {}
 
     -- 1. Direct property lookup on WBP_GameHUD_C
     for name in pairs(vitalsNames) do
@@ -942,6 +1276,14 @@ local function resolve_hud_widgets(hud)
             if w and w:IsValid() then found.compass[name] = w end
         end)
     end
+    pcall(function()
+        local w = hud.CompassContainer
+        if w and w:IsValid() then compassContainer = w end
+    end)
+    pcall(function()
+        local w = hud.WBP_Compass
+        if w and w:IsValid() then compassWidget = w end
+    end)
     pcall(function()
         local w = hud.WBP_HUD_Quickslots_ChangePrompt
         if w and w:IsValid() then changePromptFallback = w end
@@ -983,6 +1325,10 @@ local function resolve_hud_widgets(hud)
                 changePromptFallback = w
             elseif sname == "WBP_OpenFocusPrompt" and not openFocusWidget then
                 openFocusWidget = w
+            elseif sname == "CompassContainer" and not compassContainer then
+                compassContainer = w
+            elseif sname == "WBP_Compass" and not compassWidget then
+                compassWidget = w
             elseif compassNames[sname] and not found.compass[sname] then
                 found.compass[sname] = w
             elseif sname == "QuestContainer" and not questContainer then
@@ -997,6 +1343,26 @@ local function resolve_hud_widgets(hud)
             elseif sname == "MainProgressBar" and not statBarWeak then
                 if has_ancestor_named(w, "HumanStats") or has_ancestor_named(w, "VampireStats") then
                     statBarWeak = make_weak(w)
+                end
+            end
+
+            -- Spatial mappin / world marker widget detection (exclude compass pins)
+            local lname = string.lower(sname)
+            local okCls, clsObj = pcall(function() return w:GetClass() end)
+            local clsName = (okCls and clsObj and clsObj:IsValid()) and get_short_name(clsObj) or ""
+            local lcls = string.lower(clsName)
+            if (lname:find("mappin", 1, true) or lcls:find("mappin", 1, true)
+                or lname:find("spatial", 1, true) or lcls:find("spatial", 1, true))
+                and not lname:find("compass", 1, true)
+                and not lcls:find("compass", 1, true)
+                and not has_ancestor_named(w, "CompassContainer") then
+                spatialCandidates[#spatialCandidates + 1] = { w = w, name = sname, cls = clsName }
+            end
+            if sname ~= "" and not sname:match("^Overlay_") and not sname:match("^Border_")
+                and not sname:match("^SizeBox_") and not sname:match("^CanvasPanel_")
+                and not sname:match("^Image_") and not sname:match("^TextBlock_") then
+                if #allWidgetNames < 40 then
+                    allWidgetNames[#allWidgetNames + 1] = sname
                 end
             end
         end)
@@ -1047,15 +1413,120 @@ local function resolve_hud_widgets(hud)
         if wh then zones.quickslots.promptWidgets[#zones.quickslots.promptWidgets + 1] = wh end
     end
 
+    -- Isolate SpatialPinContainer from CompassContainer/WBP_Compass opacity multiplication
+    if compassContainer and compassContainer:IsValid() then
+        spatial.compassContainerWeak = make_weak(compassContainer)
+    end
+    if compassWidget and compassWidget:IsValid() then
+        spatial.compassWidgetWeak = make_weak(compassWidget)
+    end
+    local spContainer, spSource, stripWidgets = collect_compass_strip_and_spatial(hud, compassContainer, compassWidget)
+    if spContainer then
+        -- Track intermediate parents between SpatialPinContainer and CompassContainer/WBP_Compass
+        local cur = spContainer
+        for _ = 1, 10 do
+            local okP, p = pcall(function() return cur:GetParent() end)
+            if not okP or not p or not p:IsValid() then break end
+            if (compassWidget and same_uobj(p, compassWidget)) or (compassContainer and same_uobj(p, compassContainer)) then
+                local wh = make_weak(p)
+                if wh then spatial.ancestorWeaks[#spatial.ancestorWeaks + 1] = wh end
+                if compassContainer and same_uobj(p, compassContainer) then break end
+            else
+                local wh = make_weak(p)
+                if wh then spatial.ancestorWeaks[#spatial.ancestorWeaks + 1] = wh end
+            end
+            cur = p
+        end
+    end
+    if spContainer and #stripWidgets > 0 then
+        for i, sw in ipairs(stripWidgets) do
+            found.compass["CompassStrip_" .. tostring(i)] = sw
+        end
+    elseif compassContainer then
+        found.compass.CompassContainer = compassContainer
+    elseif compassWidget then
+        found.compass.WBP_Compass = compassWidget
+    end
+
     for _, w in pairs(found.vitals) do add_zone_widget("vitals", w) end
     for _, w in pairs(found.quickslots) do add_zone_widget("quickslots", w) end
     for _, w in pairs(found.compass) do add_zone_widget("compass", w) end
     for _, w in pairs(found.quests) do add_zone_widget("quests", w) end
 
-    print(string.format("%s Resolved HUD (epoch=%d): vitals=%d quickslots=%d compass=%d quests=%d timer=%s statBar=%s\n",
+    -- Spatial Mappins (3D world objective markers) resolution + one-time diagnostic log
+    local resolvedParts = {}
+    local pc = weak_get(pcWeak)
+    local myHud = nil
+    if pc then
+        pcall(function()
+            if pc.MyHUD and pc.MyHUD:IsValid() then myHud = pc.MyHUD end
+        end)
+    end
+
+    local methodHosts = {
+        { label = "WBP_Compass", obj = compassWidget },
+        { label = "WBP_GameHUD", obj = hud },
+        { label = "PlayerController", obj = pc },
+        { label = "MyHUD", obj = myHud },
+    }
+    for _, cand in ipairs(methodHosts) do
+        if cand.obj and not spatial.methodHostWeak then
+            local hasEnable, hasDisable = false, false
+            pcall(function()
+                hasEnable = (cand.obj.EnableSpatialMappins ~= nil)
+                hasDisable = (cand.obj.DisableSpatialMappins ~= nil)
+            end)
+            if hasEnable and hasDisable then
+                spatial.methodHostWeak = make_weak(cand.obj)
+                spatial.methodHostLabel = cand.label
+                resolvedParts[#resolvedParts + 1] = cand.label .. ":Enable/DisableSpatialMappins"
+            end
+        end
+        if cand.obj and not spatial.containerWeak then
+            pcall(function()
+                if cand.obj.GetMappinContainer ~= nil then
+                    local mc = cand.obj:GetMappinContainer()
+                    if mc and mc:IsValid() then
+                        spatial.containerWeak = make_weak(mc)
+                        resolvedParts[#resolvedParts + 1] = cand.label .. ":GetMappinContainer()"
+                    end
+                end
+            end)
+        end
+    end
+
+    if spContainer then
+        weak_release(spatial.containerWeak)
+        spatial.containerWeak = make_weak(spContainer)
+        local spName = get_short_name(spContainer)
+        local spCls = ""
+        pcall(function()
+            local c = spContainer:GetClass()
+            if c and c:IsValid() then spCls = get_short_name(c) end
+        end)
+        resolvedParts[#resolvedParts + 1] = string.format("%s(name=%s,class=%s,strip=%d)",
+            tostring(spSource), spName, spCls, #stripWidgets)
+    end
+
+    for _, sc in ipairs(spatialCandidates) do
+        local wh = make_weak(sc.w)
+        if wh then
+            spatial.extraWidgets[#spatial.extraWidgets + 1] = wh
+            resolvedParts[#resolvedParts + 1] = "widget:" .. sc.name .. "(" .. sc.cls .. ")"
+        end
+    end
+
+    spatial.resolvedDesc = (#resolvedParts > 0) and table.concat(resolvedParts, ", ") or "none"
+
+    print(string.format("%s Resolved HUD (epoch=%d): vitals=%d quickslots=%d compass=%d quests=%d timer=%s statBar=%s spatial=[%s]\n",
         MOD_NAME, myEpoch, #zones.vitals.widgets, #zones.quickslots.widgets,
         #zones.compass.widgets, #zones.quests.widgets,
-        tostring(hudTimerWeak ~= nil), tostring(statBarWeak ~= nil)))
+        tostring(hudTimerWeak ~= nil), tostring(statBarWeak ~= nil), spatial.resolvedDesc))
+
+    if #resolvedParts == 0 then
+        print(string.format("%s SpatialMappins diagnostic (WBP_GameHUD_C named children): %s\n",
+            MOD_NAME, table.concat(allWidgetNames, ", ")))
+    end
 
     -- Wake all adaptive zones briefly on HUD birth, then fade out after FadeOutDelay
     local now = os.clock()
@@ -1069,6 +1540,40 @@ end
 -- Lightweight 500ms State-Delta Check (Game-Thread Only, Weak Refs Only)
 -- ============================================================================
 
+local function poll_tp_commands()
+    local f = io.open(TP_COMMANDS_PATH, "r")
+    if not f then return end
+    if not tpLogState.loggedOpen then
+        tpLogState.loggedOpen = true
+        print(string.format("%s Watching tp_commands.log at %s\n", MOD_NAME, TP_COMMANDS_PATH))
+    end
+    local size = f:seek("end") or 0
+    if not tpLogState.initialized then
+        tpLogState.offset = size
+        tpLogState.initialized = true
+        f:close()
+        return
+    end
+    if size < tpLogState.offset then
+        tpLogState.offset = 0
+    end
+    if size > tpLogState.offset then
+        f:seek("set", tpLogState.offset)
+        local chunk = f:read("*a")
+        tpLogState.offset = size
+        f:close()
+        if type(chunk) == "string" then
+            for line in chunk:gmatch("[^\r\n]+") do
+                if line:find("tp_ping_objective", 1, true) then
+                    trigger_objective_ping()
+                end
+            end
+        end
+    else
+        f:close()
+    end
+end
+
 local function start_lightweight_monitor()
     if monitorRunning then return end
     monitorRunning = true
@@ -1077,7 +1582,11 @@ local function start_lightweight_monitor()
         sync_preview()
         local hud = weak_get(hudWeak)
         if hud and inGameplayPawn and not isGamePaused then
+            poll_tp_commands()
             enforce_always_hide()
+            if cfg.WorldMarkers == WORLD_MARKERS_PING and os.clock() < spatial.pingUntil then
+                apply_spatial_alpha(compute_spatial_target(os.clock()), false)
+            end
             -- 1. Check fresh pc.Pawn for combat/weapon/focus state
             local pc = weak_get(pcWeak)
             if pc then
@@ -1146,7 +1655,7 @@ local function start_lightweight_monitor()
             end
         end
 
-        local nextDelay = (preview.openPage == "TbodImmersiveHud" or isGamePaused or not inGameplayPawn) and 120 or 500
+        local nextDelay = (preview.openPage == "TbodImmersiveHud" or isGamePaused or not inGameplayPawn or cfg.WorldMarkers == WORLD_MARKERS_PING) and 120 or 500
         ExecuteInGameThreadWithDelay(nextDelay, tick)
     end
 
