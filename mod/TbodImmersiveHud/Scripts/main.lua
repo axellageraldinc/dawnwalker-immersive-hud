@@ -1607,9 +1607,9 @@ local function start_lightweight_monitor()
                             weaponDrawn = nextWeapon
                             hardLockOn = lockVal
                             if focusVal or nextWeapon or lockVal then
-                                wake_zones({ "vitals", "quickslots", "compass" })
+                                wake_zones({ "vitals", "quickslots", "compass", "quests" })
                             else
-                                evaluate_all_zones(false)
+                                wake_zones({ "vitals", "quickslots", "compass", "quests" })
                             end
                         end
                     end
@@ -1749,30 +1749,30 @@ ExecuteInGameThreadWithDelay(500, function()
     -- Combat & Weapon Drawn
     register_safe_hook("/Script/DogwoodCombat.PlayerCombatComponent:OnCombatStarted", function()
         inCombat = true
-        wake_zones({ "vitals", "quickslots", "compass" })
+        wake_zones({ "vitals", "quickslots", "compass", "quests" })
     end)
     register_safe_hook("/Script/DogwoodCombat.PlayerCombatComponent:OnCombatEnded", function()
         inCombat = false
-        wake_zones({ "vitals", "quickslots", "compass" })
+        wake_zones({ "vitals", "quickslots", "compass", "quests" })
     end)
     register_safe_hook("/Script/Dawnwalker.DawnwalkerPlayerCharacter:OnCombatModeChanged", function(_self, bInCombat)
         local active = unwrap_param(bInCombat)
         if active ~= nil then
             weaponDrawn = (active == true)
         end
-        wake_zones({ "vitals", "quickslots", "compass" })
+        wake_zones({ "vitals", "quickslots", "compass", "quests" })
         schedule_always_hide_reassert()
     end)
 
     -- Focus Mode (L2) & Shadowstep
     local function on_focus_enter()
         inFocusMode = true
-        wake_zones({ "vitals", "quickslots", "compass" })
+        wake_zones({ "vitals", "quickslots", "compass", "quests" })
         schedule_always_hide_reassert()
     end
     local function on_focus_exit()
         inFocusMode = false
-        wake_zones({ "vitals", "quickslots", "compass" })
+        wake_zones({ "vitals", "quickslots", "compass", "quests" })
         schedule_always_hide_reassert()
     end
     register_safe_hook("/Script/Dawnwalker.DawnwalkerPlayerCharacter:CallOnFocusModeStarted", on_focus_enter)
@@ -1781,7 +1781,7 @@ ExecuteInGameThreadWithDelay(500, function()
     register_safe_hook("/Script/DogwoodCombat.CombatFocusComponent:OnFocusModeEntered", on_focus_enter)
     register_safe_hook("/Script/DogwoodCombat.CombatFocusComponent:OnFocusModeExited", on_focus_exit)
     register_safe_hook("/Script/Dawnwalker.DWCharacterShadowstepComponent:StartShadowstep", function()
-        wake_zones({ "vitals", "quickslots", "compass" })
+        wake_zones({ "vitals", "quickslots", "compass", "quests" })
     end)
 
     -- Damage / Dodge / Blood Feeding
