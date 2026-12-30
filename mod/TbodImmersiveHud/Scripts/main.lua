@@ -674,7 +674,7 @@ end
 local function is_zone_held(zoneName)
     local activeCombatOrFocus = inCombat or weaponDrawn or inFocusMode or hardLockOn
     if not activeCombatOrFocus then return false end
-    return zoneName == "vitals" or zoneName == "quickslots" or zoneName == "compass"
+    return zoneName == "vitals" or zoneName == "quickslots" or zoneName == "compass" or zoneName == "quests"
 end
 
 local function compute_zone_target(zoneName, now)
