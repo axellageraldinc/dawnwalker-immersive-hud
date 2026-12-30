@@ -1,0 +1,16 @@
+{
+  "manifest_version": 1,
+  "id": "TbodImmersiveHud",
+  "name": "Immersive HUD",
+  "version": "1.0.0",
+  "categories": [
+    "interface"
+  ],
+  "description": "Event-driven adaptive HUD that cleanly fades Vitals, Quickslots, Compass & Time, and Quests during calm exploration while keeping quickslot shortcuts active.",
+  "dependencies": [
+    {
+      "id": "UE4SS",
+      "url": "https://github.com/UE4SS-RE/RE-UE4SS"
+    }
+  ]
+}
