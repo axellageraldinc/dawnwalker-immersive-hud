@@ -845,20 +845,18 @@ end
 
 local function schedule_always_hide_reassert()
     local myEpoch = hudEpoch
-    ExecuteInGameThreadWithDelay(30, function()
-        if myEpoch == hudEpoch then
-            evaluate_all_zones(true)
-            enforce_always_hide()
-        end
-    end)
-    ExecuteInGameThreadWithDelay(200, function()
-        if myEpoch == hudEpoch then
-            enforce_always_hide()
-            if cfg.WorldMarkers == WORLD_MARKERS_PING then
-                apply_spatial_alpha(compute_spatial_target(os.clock()), true)
+    local function reassert()
+        if myEpoch ~= hudEpoch then return end
+        enforce_always_hide()
+        if cfg.WorldMarkers == WORLD_MARKERS_PING and not fadeRunning then
+            local spTgt = compute_spatial_target(os.clock())
+            if math.abs(spatial.alpha - spTgt) <= 0.005 then
+                apply_spatial_alpha(spTgt, true)
             end
         end
-    end)
+    end
+    ExecuteInGameThreadWithDelay(30, reassert)
+    ExecuteInGameThreadWithDelay(200, reassert)
 end
 
 local function schedule_next_wake_check(now)
@@ -1584,8 +1582,8 @@ local function start_lightweight_monitor()
         if hud and inGameplayPawn and not isGamePaused then
             poll_tp_commands()
             enforce_always_hide()
-            if cfg.WorldMarkers == WORLD_MARKERS_PING and os.clock() < spatial.pingUntil then
-                apply_spatial_alpha(compute_spatial_target(os.clock()), false)
+            if cfg.WorldMarkers == WORLD_MARKERS_PING and os.clock() < spatial.pingUntil and not fadeRunning and spatial.alpha >= 0.995 then
+                apply_spatial_alpha(1.0, false)
             end
             -- 1. Check fresh pc.Pawn for combat/weapon/focus state
             local pc = weak_get(pcWeak)
